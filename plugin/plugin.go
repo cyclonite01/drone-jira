@@ -74,6 +74,10 @@ type Args struct {
 	ConnectHostname string `envconfig:"PLUGIN_CONNECT_HOSTNAME"`
 	// Issue Keys(optional)
 	IssueKeys []string `envconfig:"PLUGIN_ISSUEKEYS"`
+	// Jira Server URL (required for PAT auth)
+	JiraServerURL string `envconfig:"PLUGIN_JIRA_SERVER_URL"`
+	// Jira Personal Access Token (required for PAT auth)
+	PATToken string `envconfig:"PLUGIN_PAT_TOKEN"`
 }
 
 // Exec executes the plugin.
@@ -196,12 +200,33 @@ func Exec(ctx context.Context, args Args) error {
 		},
 	}
 	// validation of arguments
-	if (args.ClientID == "" && args.ClientSecret == "") && (args.ConnnectKey == "") {
-		logger.Debugln("client id and secret are empty. specify the client id and secret or specify connect key")
-		return errors.New("No client id & secret or connect token & hostname provided")
+	if (args.ClientID == "" && args.ClientSecret == "") && (args.ConnnectKey == "") && (args.JiraServerURL == "" || args.PATToken == "") {
+		logger.Debugln("no authentication method provided: client id and secret are empty, connect key is empty, and PAT credentials are incomplete")
+		return errors.New("no authentication method provided: specify client id & secret, connect key & hostname, or jira server url & PAT token")
 	}
-	// create tokens and deployments
-	if args.ClientID != "" && args.ClientSecret != "" {
+	// Jira Server with PAT authentication
+	if args.JiraServerURL != "" && args.PATToken != "" {
+		logger = logger.WithField("jira_server_url", args.JiraServerURL)
+		logger.Infoln("using Jira Server with PAT authentication")
+
+		// Create proper PR link if this is a pull request
+		var commentText string
+		if args.PullRequest.Number > 0 && args.Repo.Link != "" {
+			prLink := fmt.Sprintf("%s/pull/%d", args.Repo.Link, args.PullRequest.Number)
+			commentText = fmt.Sprintf("Pull Request: %s\nBuild #%d - %s", prLink, args.Build.Number, state)
+		} else {
+			commentText = fmt.Sprintf("Build #%d - %s\nBuild URL: %s", args.Build.Number, state, deeplink)
+		}
+
+		for _, issue := range issues {
+			commentErr := addJiraServerComment(args.JiraServerURL, args.PATToken, issue, commentText, args.Level)
+			if commentErr != nil {
+				logger.WithError(commentErr).
+					Errorln("cannot add comment to Jira issue")
+				return commentErr
+			}
+		}
+	} else if args.ClientID != "" && args.ClientSecret != "" {
 		// get cloud id
 		cloudID, err := getCloudID(instanceName, args.CloudID)
 		if err != nil {
@@ -256,7 +281,12 @@ func Exec(ctx context.Context, args Args) error {
 
 	if len(issues) > 0 {
 		for _, issue_key := range issues {
-			ticketLink := fmt.Sprintf("https://%s.atlassian.net/browse/%s", args.Instance, issue_key)
+			var ticketLink string
+			if args.JiraServerURL != "" {
+				ticketLink = fmt.Sprintf("%s/browse/%s", args.JiraServerURL, issue_key)
+			} else {
+				ticketLink = fmt.Sprintf("https://%s.atlassian.net/browse/%s", args.Instance, issue_key)
+			}
 			ticketLinks = append(ticketLinks, ticketLink)
 		}
 	}
@@ -455,4 +485,50 @@ func lookupTenant(tenant string) (*Tenant, error) {
 	out := new(Tenant)
 	err = json.NewDecoder(res.Body).Decode(out)
 	return out, err
+}
+
+// addJiraServerComment adds a comment to a Jira Server issue using PAT authentication
+func addJiraServerComment(jiraServerURL, patToken, issueKey, commentText, debug string) error {
+	endpoint := fmt.Sprintf("%s/rest/api/2/issue/%s/comment", jiraServerURL, issueKey)
+
+	payload := map[string]string{"body": commentText}
+	buf := new(bytes.Buffer)
+	if err := json.NewEncoder(buf).Encode(payload); err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest("POST", endpoint, buf)
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+patToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	switch debug {
+	case "debug", "trace", "DEBUG", "TRACE":
+		out, _ := httputil.DumpRequest(req, true)
+		outString := string(out)
+		logrus.WithField("request", outString).Info("request prepared")
+	}
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+
+	switch debug {
+	case "debug", "trace", "DEBUG", "TRACE":
+		out, _ := httputil.DumpResponse(res, true)
+		outString := string(out)
+		logrus.WithField("status", res.Status).WithField("response", outString).Info("request complete")
+	}
+
+	if res.StatusCode > 299 {
+		body, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("error code %d: %s", res.StatusCode, string(body))
+	}
+
+	return nil
 }
