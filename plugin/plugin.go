@@ -209,21 +209,26 @@ func Exec(ctx context.Context, args Args) error {
 		logger = logger.WithField("jira_server_url", args.JiraServerURL)
 		logger.Infoln("using Jira Server with PAT authentication")
 
-		// Create proper PR link if this is a pull request
-		var commentText string
+		// Create clean PR/build link
+		var newDocText string
 		if args.PullRequest.Number > 0 && args.Repo.Link != "" {
-			prLink := fmt.Sprintf("%s/pull/%d", args.Repo.Link, args.PullRequest.Number)
-			commentText = fmt.Sprintf("Pull Request: %s\nBuild #%d - %s", prLink, args.Build.Number, state)
+			// For pull requests, just add the PR link
+			newDocText = fmt.Sprintf("%s/pulls/%d", args.Repo.Link, args.PullRequest.Number)
 		} else {
-			commentText = fmt.Sprintf("Build #%d - %s\nBuild URL: %s", args.Build.Number, state, deeplink)
+			// For regular builds, add the build link (fix any existing "pull" to "pulls")
+			buildURL := deeplink
+			if strings.Contains(buildURL, "/pull/") {
+				buildURL = strings.Replace(buildURL, "/pull/", "/pulls/", -1)
+			}
+			newDocText = buildURL
 		}
 
 		for _, issue := range issues {
-			commentErr := addJiraServerComment(args.JiraServerURL, args.PATToken, issue, commentText, args.Level)
-			if commentErr != nil {
-				logger.WithError(commentErr).
-					Errorln("cannot add comment to Jira issue")
-				return commentErr
+			docErr := updateJiraRelevantDocumentation(args.JiraServerURL, args.PATToken, issue, newDocText, args.Level)
+			if docErr != nil {
+				logger.WithError(docErr).
+					Errorln("cannot update Relevant Documentation field in Jira issue")
+				return docErr
 			}
 		}
 	} else if args.ClientID != "" && args.ClientSecret != "" {
@@ -319,7 +324,7 @@ func getOauthToken(args Args) (string, error) {
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		return "", err
 	}
-	req, err := http.NewRequest("POST", endpoint, buf)
+	req, err := http.NewRequest("PUT", endpoint, buf)
 	if err != nil {
 		return "", err
 	}
@@ -370,7 +375,7 @@ func createDeployment(payload DeploymentPayload, cloudID, debug, oauthToken stri
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		return err
 	}
-	req, err := http.NewRequest("POST", endpoint, buf)
+	req, err := http.NewRequest("PUT", endpoint, buf)
 	if err != nil {
 		return err
 	}
@@ -401,7 +406,7 @@ func createConnectDeployment(payload DeploymentPayload, cloudID, debug, jwtToken
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		return err
 	}
-	req, err := http.NewRequest("POST", endpoint, buf)
+	req, err := http.NewRequest("PUT", endpoint, buf)
 	if err != nil {
 		return err
 	}
@@ -432,7 +437,7 @@ func createConnectBuild(payload BuildPayload, cloudID, debug, jwtToken string) e
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		return err
 	}
-	req, err := http.NewRequest("POST", endpoint, buf)
+	req, err := http.NewRequest("PUT", endpoint, buf)
 	if err != nil {
 		return err
 	}
@@ -487,17 +492,72 @@ func lookupTenant(tenant string) (*Tenant, error) {
 	return out, err
 }
 
-// addJiraServerComment adds a comment to a Jira Server issue using PAT authentication
-func addJiraServerComment(jiraServerURL, patToken, issueKey, commentText, debug string) error {
-	endpoint := fmt.Sprintf("%s/rest/api/2/issue/%s/comment", jiraServerURL, issueKey)
+// updateJiraRelevantDocumentation updates the Relevant Documentation field in a Jira Server issue using PAT authentication
+func updateJiraRelevantDocumentation(jiraServerURL, patToken, issueKey, newDocText, debug string) error {
+	// First get the current content of the Relevant Documentation field
+	getEndpoint := fmt.Sprintf("%s/rest/api/2/issue/%s?fields=customfield_27206", jiraServerURL, issueKey)
 
-	payload := map[string]string{"body": commentText}
+	getReq, err := http.NewRequest("GET", getEndpoint, nil)
+	if err != nil {
+		return err
+	}
+	getReq.Header.Set("Authorization", "Bearer "+patToken)
+
+	getRes, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		return err
+	}
+	defer getRes.Body.Close()
+
+	if getRes.StatusCode > 299 {
+		body, _ := io.ReadAll(getRes.Body)
+		return fmt.Errorf("error getting current documentation field: %d: %s", getRes.StatusCode, string(body))
+	}
+
+	var issueResponse struct {
+		Fields struct {
+			RelevantDoc string `json:"customfield_27206"`
+		} `json:"fields"`
+	}
+
+	if err := json.NewDecoder(getRes.Body).Decode(&issueResponse); err != nil {
+		return err
+	}
+
+	currentDoc := issueResponse.Fields.RelevantDoc
+
+	// Check if the link already exists in the current documentation
+	// Since newDocText is now just the URL, we can check it directly
+	if strings.Contains(currentDoc, newDocText) {
+		switch debug {
+		case "debug", "trace", "DEBUG", "TRACE":
+			logrus.WithField("issue", issueKey).WithField("link", newDocText).Info("link already exists in Relevant Documentation, skipping")
+		}
+		return nil // Don't add duplicate
+	}
+
+	// Append new documentation with proper newline formatting
+	var updatedDoc string
+	if currentDoc == "" {
+		updatedDoc = newDocText
+	} else {
+		updatedDoc = currentDoc + "\n" + newDocText
+	}
+
+	// Now update the field
+	updateEndpoint := fmt.Sprintf("%s/rest/api/2/issue/%s", jiraServerURL, issueKey)
+	payload := map[string]interface{}{
+		"fields": map[string]interface{}{
+			"customfield_27206": updatedDoc,
+		},
+	}
+
 	buf := new(bytes.Buffer)
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		return err
 	}
 
-	req, err := http.NewRequest("POST", endpoint, buf)
+	req, err := http.NewRequest("PUT", updateEndpoint, buf)
 	if err != nil {
 		return err
 	}
